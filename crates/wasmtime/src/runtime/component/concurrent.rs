@@ -18,8 +18,12 @@
 //!
 //! ## Top-level API (e.g. kicking off host->guest calls and driving the event loop)
 //!
-//! - `[Typed]Func::call_concurrent`: Start a host->guest call to an
-//! async-lifted or sync-lifted import, creating a guest task.
+//! - `[Typed]Func::{call_concurrent,start_call_concurrent}`: Start a
+//! host->guest call to an async-lifted or sync-lifted export, creating a guest
+//! task. The `start_*` forms expose a [`GuestTaskHandle`] immediately.
+//!
+//! - [`GuestTaskHandle`]: Request cancellation and wait for the guest
+//! task's implicit thread to exit.
 //!
 //! - `StoreContextMut::run_concurrent`: Run the event loop for the specified
 //! instance, allowing any and all tasks belonging to that instance to make
@@ -112,6 +116,7 @@ pub use futures_and_streams::{
     StreamProducer, StreamReader, StreamResult, VecBuffer, WriteBuffer,
 };
 pub(crate) use futures_and_streams::{ResourcePair, lower_error_context_to_index};
+pub use task::{GuestTaskCancelled, GuestTaskHandle};
 #[cfg(feature = "task-group-hook")]
 pub use task_group_hook::TaskGroupHook;
 pub use task_group_hook::TaskGroupId;
@@ -122,6 +127,7 @@ mod func;
 mod future_stream_any;
 mod futures_and_streams;
 pub(crate) mod table;
+mod task;
 #[cfg(feature = "task-group-hook")]
 mod task_group_hook;
 #[cfg(not(feature = "task-group-hook"))]
@@ -2061,6 +2067,7 @@ impl StoreOpaque {
         } else {
             Caller::Host {
                 tx: None,
+                task_handle_state: None,
                 caller: self.materialize_host_task_id()?,
             }
         };
@@ -2656,6 +2663,13 @@ impl StoreOpaque {
         }
 
         if !task.decremented_interesting_task_count && task.exited && task.returned_or_cancelled() {
+            let task_handle_state = match &task.caller {
+                Caller::Host {
+                    task_handle_state, ..
+                } => task_handle_state.clone(),
+                Caller::Guest { .. } => None,
+            };
+
             task.decremented_interesting_task_count = true;
 
             debug_assert!(state.interesting_tasks > 0);
@@ -2664,6 +2678,14 @@ impl StoreOpaque {
                 && let Some(waker) = state.interesting_tasks_empty_waker.take()
             {
                 waker.wake();
+            }
+
+            // Complete any host-owned handles before the reference count
+            // decrement below may delete the task, so that a handle never
+            // refers to a deleted (and possibly reused) table entry while it
+            // still reports the task as running.
+            if let Some(task_handle_state) = task_handle_state {
+                task_handle_state.complete();
             }
         }
 
@@ -2679,7 +2701,10 @@ impl StoreOpaque {
     /// actually run any wasm code yet. This requires cleaning up metadata such
     /// as thread information attached to the task.
     ///
-    /// This is used for task cancellation via `subtask.cancel`, the intrinsic.
+    /// The entry points for this function are:
+    ///
+    /// * Guest cancellation via the `subtask.cancel` intrinsic.
+    /// * Host cancellation via [`GuestTaskHandle::cancel`].
     fn cancel_guest_subtask_without_lowered_parameters(
         &mut self,
         caller_instance: RuntimeInstance,
@@ -2754,6 +2779,101 @@ impl StoreOpaque {
             }
         }
         Ok(())
+    }
+
+    /// Deliver a cooperative cancellation request to the specified guest task,
+    /// whose parameters have already been lowered.
+    ///
+    /// This records the request, queues `Event::Cancelled` for the task, and
+    /// wakes the first of its threads which is in a cancellable wait or yield.
+    /// Callers are responsible for checking whether a request is permitted.
+    ///
+    /// When `switch_to_task` is true, this preserves the guest
+    /// `subtask.cancel` behavior of immediately switching to a cancellable
+    /// callee; the caller must then yield to it. Host callers use
+    /// high-priority queueing instead because another switch item may already
+    /// be pending when an `Accessor` is polled.
+    fn request_guest_task_cancellation(
+        &mut self,
+        guest_task: TableId<GuestTask>,
+        switch_to_task: bool,
+    ) -> Result<GuestTaskCancellation> {
+        let state = self.concurrent_state_mut()?;
+        let task = state.get_mut(guest_task)?;
+        // Note that this might overwrite an event that was set earlier (e.g.
+        // `Event::None` if the task is yielding), but that's okay -- this
+        // should supersede the previous state.
+        task.cancel_requested = true;
+        task.event = Some(Event::Cancelled);
+        let runtime_instance = task.instance;
+
+        let mut switched = false;
+        for thread in task.threads.clone() {
+            let thread = QualifiedThreadId {
+                task: guest_task,
+                thread,
+            };
+            let state = self.concurrent_state_mut()?;
+
+            match state.get_mut(thread.thread)?.wake_on_cancel.take() {
+                WakeOnCancel::Waiting(set) => {
+                    // The thread is in a cancellable wait, so wake it up:
+                    let instance = state.take_callback_waiter(set, thread)?;
+                    let item = WorkItem::GuestCall {
+                        instance: runtime_instance,
+                        call: GuestCall {
+                            thread,
+                            kind: GuestCallKind::DeliverEvent {
+                                instance,
+                                set: Some(set),
+                            },
+                        },
+                    };
+                    if switch_to_task {
+                        state.set_switch_item(item)?;
+                        switched = true;
+                    } else {
+                        state.push_high_priority(item);
+                    }
+                    break;
+                }
+                WakeOnCancel::Yielding => {
+                    let promoted = if switch_to_task {
+                        state.promote_thread_work_item(thread)?
+                    } else {
+                        state.promote_thread_work_item_to_high_priority(thread)
+                    };
+                    if promoted {
+                        switched = switch_to_task;
+                        break;
+                    } else if self
+                        .instance_state(runtime_instance)
+                        .concurrent_state()
+                        .pending
+                        .contains_key(&thread)
+                    {
+                        // The thread's work item was parked in `pending`
+                        // because its instance can't be entered right now, so
+                        // the cancellation can't be delivered yet. It'll be
+                        // delivered via `GuestTask::event` once the instance
+                        // becomes enterable and the work item runs. Until then
+                        // the thread is still yielding, so restore
+                        // `wake_on_cancel` and move on to the next thread.
+                        self.concurrent_state_mut()?
+                            .get_mut(thread.thread)?
+                            .wake_on_cancel = WakeOnCancel::Yielding;
+                    } else {
+                        bail_bug!("thread with `WakeOnCancel::Yielding` not promotable");
+                    }
+                }
+                WakeOnCancel::None => {}
+            }
+        }
+
+        Ok(GuestTaskCancellation {
+            runtime_instance,
+            switched,
+        })
     }
 
     /// Used by `ResourceTables` to record the scope of a borrow to get undone
@@ -3991,7 +4111,7 @@ impl Instance {
             .ok_or_else(|| Trap::TaskCancelOrReturnTwice)?;
 
         if !task.result.is_none() {
-            bail_bug!("task result should not bet set yet");
+            bail_bug!("task result should not be set yet");
         }
 
         log::trace!("task.cancel for {guest_thread:?}");
@@ -4030,6 +4150,11 @@ impl Instance {
 
         if let Caller::Host { tx, .. } = &mut task.caller {
             if let Some(tx) = tx.take() {
+                let result = match status {
+                    Status::Returned => HostCallResult::Returned(result),
+                    Status::ReturnCancelled => HostCallResult::Cancelled,
+                    _ => bail_bug!("invalid terminal status for host call: {status:?}"),
+                };
                 _ = tx.send(result);
             }
         } else {
@@ -4649,22 +4774,11 @@ impl Instance {
                 return Ok(Status::StartCancelled as u32);
             } else if !task.returned_or_cancelled() {
                 // Started, but not yet returned or cancelled; send the
-                // `CANCELLED` event
-                //
-                // Note that this might overwrite an event that was set earlier
-                // (e.g. `Event::None` if the task is yielding), but that's
-                // okay -- this should supersede the previous state.
-                task.cancel_requested = true;
-                task.event = Some(Event::Cancelled);
-                let runtime_instance = task.instance;
-                for thread in task.threads.clone() {
-                    let thread = QualifiedThreadId {
-                        task: guest_task,
-                        thread,
-                    };
-                    let concurrent_state = store.concurrent_state_mut()?;
-                    let thread_mut = concurrent_state.get_mut(thread.thread)?;
-
+                // `CANCELLED` event through the request path shared with
+                // `GuestTaskHandle::cancel`.
+                let cancellation = store.request_guest_task_cancellation(guest_task, true)?;
+                if cancellation.switched {
+                    let runtime_instance = cancellation.runtime_instance;
                     let yield_ = |store: &mut StoreOpaque| {
                         // While we're yielding, temporarily set
                         // `do_not_suspend` to false on the subtask's instance
@@ -4696,56 +4810,7 @@ impl Instance {
 
                         Ok::<(), crate::Error>(())
                     };
-
-                    match thread_mut.wake_on_cancel.take() {
-                        WakeOnCancel::Waiting(set) => {
-                            // The thread is in a cancellable wait, so wake it up:
-                            let instance = concurrent_state.take_callback_waiter(set, thread)?;
-                            let item = WorkItem::GuestCall {
-                                instance: runtime_instance,
-                                call: GuestCall {
-                                    thread,
-                                    kind: GuestCallKind::DeliverEvent {
-                                        instance,
-                                        set: Some(set),
-                                    },
-                                },
-                            };
-                            concurrent_state.set_switch_item(item)?;
-
-                            yield_(store)?;
-
-                            break;
-                        }
-                        WakeOnCancel::Yielding => {
-                            if concurrent_state.promote_thread_work_item(thread)? {
-                                yield_(store)?;
-                                break;
-                            } else if store
-                                .instance_state(runtime_instance)
-                                .concurrent_state()
-                                .pending
-                                .contains_key(&thread)
-                            {
-                                // The thread's work item was parked in
-                                // `pending` because its instance can't be
-                                // entered right now, so the cancellation
-                                // can't be delivered yet. It'll be delivered
-                                // via `GuestTask::event` once the instance
-                                // becomes enterable and the work item runs.
-                                // Until then the thread is still yielding, so
-                                // restore `wake_on_cancel` and move on to the
-                                // next thread.
-                                store
-                                    .concurrent_state_mut()?
-                                    .get_mut(thread.thread)?
-                                    .wake_on_cancel = WakeOnCancel::Yielding;
-                            } else {
-                                bail_bug!("thread with `WakeOnCancel::Yielding` not promotable");
-                            }
-                        }
-                        WakeOnCancel::None => {}
-                    }
+                    yield_(store)?;
                 }
 
                 // Guest tasks need to block if they have not yet returned or
@@ -5348,7 +5413,9 @@ enum Caller {
     /// The host called the guest task.
     Host {
         /// If present, may be used to deliver the result.
-        tx: Option<oneshot::Sender<LiftedResult>>,
+        tx: Option<oneshot::Sender<HostCallResult>>,
+        /// State shared with any host-owned guest task handles for this call.
+        task_handle_state: Option<task::GuestTaskHandleState>,
         /// The host task which called into the guest, or `None` for a call from
         /// the top-level host. The task may belong to an entirely unrelated
         /// top-level component instance than the one the host called into.
@@ -5593,6 +5660,10 @@ pub(crate) struct GuestTask {
     /// `subtask.cancel` while it was still unresolved. A subsequent
     /// `subtask.cancel` of the same task traps. This matches the spec's
     /// `Subtask.cancellation_requested`.
+    ///
+    /// For a host-called task this is also set by `GuestTaskHandle::cancel`,
+    /// which may request cancellation after the task has resolved; further
+    /// host requests are then no-ops.
     cancel_requested: bool,
     /// Whether or not we've sent a `Status::Starting` event to any current or
     /// future waiters for this waitable.
@@ -5915,6 +5986,21 @@ type RawLift = Box<
 /// type by a host caller (or simply ignored in the case of a guest caller; see
 /// `DummyResult`).
 type LiftedResult = Box<dyn Any + Send + Sync>;
+
+/// The terminal call result delivered to a host caller.
+enum HostCallResult {
+    Returned(LiftedResult),
+    Cancelled,
+}
+
+/// Return value of [`StoreOpaque::request_guest_task_cancellation`].
+struct GuestTaskCancellation {
+    /// The runtime instance to which the cancelled task belongs.
+    runtime_instance: RuntimeInstance,
+    /// Whether a switch item to the cancelled task was set, in which case the
+    /// requesting guest thread must yield to it.
+    switched: bool,
+}
 
 /// Used to return a result from a `LiftFn` when the actual result has already
 /// been lowered to a guest task's stack and linear memory.
@@ -6584,6 +6670,50 @@ impl ConcurrentState {
         })
     }
 
+    /// Ensure a ready thread's queued work item is in the high-priority queue,
+    /// returning whether such an item was found.
+    ///
+    /// Host cancellation cannot always use `switch_item` because another
+    /// deterministic switch may already be pending. Moving the item out of the
+    /// low-priority queue is sufficient to ensure prompt delivery, and an item
+    /// already in a switch slot or the high-priority queue is left in place to
+    /// preserve any stronger scheduling requirement already recorded.
+    fn promote_thread_work_item_to_high_priority(&mut self, thread: QualifiedThreadId) -> bool {
+        let is_thread_item = |item: &WorkItem| match item {
+            WorkItem::ResumeThread {
+                thread: item_thread,
+                ..
+            }
+            | WorkItem::GuestCall {
+                call:
+                    GuestCall {
+                        thread: item_thread,
+                        ..
+                    },
+                ..
+            } => *item_thread == thread,
+            _ => false,
+        };
+
+        if matches!(&self.switch_item, Some(item) if is_thread_item(item))
+            || matches!(&self.next_switch_item, Some(item) if is_thread_item(item))
+            || self.high_priority.iter().any(is_thread_item)
+        {
+            return true;
+        }
+
+        // Scan from the back, matching `promote_work_item_matching`, since
+        // items are popped from the back of the queue.
+        match self.low_priority.iter().rposition(is_thread_item) {
+            Some(index) => {
+                let item = self.low_priority.remove(index).unwrap();
+                self.push_high_priority(item);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn promote_work_item_matching<F>(&mut self, mut predicate: F) -> Result<bool>
     where
         F: FnMut(&WorkItem) -> bool,
@@ -6815,7 +6945,9 @@ pub(crate) struct PreparedCall<R> {
     param_count: usize,
     /// The `oneshot::Receiver` to which the result of the call will be
     /// delivered when it is available.
-    rx: oneshot::Receiver<LiftedResult>,
+    rx: oneshot::Receiver<HostCallResult>,
+    /// The handle used to cancel the task or wait for it to exit.
+    task_handle: GuestTaskHandle,
     _phantom: PhantomData<R>,
 }
 
@@ -6831,18 +6963,57 @@ impl<R> PreparedCall<R> {
             .concurrent_state_mut()?
             .increment_task_ref_count(self.thread.task)?;
 
-        Ok(TaskId {
-            task: self.thread.task,
-        })
+        Ok(self.task_handle.task_id())
     }
 }
 
 /// Represents a task created by `prepare_call`.
+#[derive(Copy, Clone)]
 pub(crate) struct TaskId {
     task: TableId<GuestTask>,
+    runtime_instance: RuntimeInstance,
 }
 
 impl TaskId {
+    /// Request cancellation for this task on behalf of its host caller.
+    ///
+    /// The caller must ensure the task has not yet completed (i.e. that its
+    /// `GuestTaskHandleState` is not complete), since a completed task may
+    /// already have been deleted.
+    fn cancel(&self, store: &mut StoreOpaque) -> Result<()> {
+        let task = store.concurrent_state_mut()?.get_mut(self.task)?;
+        if !task.already_lowered_parameters() {
+            // Not yet started: remove the queued call without entering the
+            // guest. Take the result channel first since the task may be
+            // deleted while it is cleaned up.
+            let tx = match &mut task.caller {
+                Caller::Host { tx, .. } => tx.take(),
+                Caller::Guest { .. } => {
+                    bail_bug!("host task handle refers to a guest-called task")
+                }
+            };
+            store.cancel_guest_subtask_without_lowered_parameters(
+                self.runtime_instance,
+                self.task,
+            )?;
+            if let Some(tx) = tx {
+                _ = tx.send(HostCallResult::Cancelled);
+            }
+            return Ok(());
+        }
+
+        // A request is a no-op once one has already been made (including one
+        // the guest acknowledged with `task.cancel`) or once the implicit
+        // thread has exited. A task which has produced its result but is
+        // still running may still be asked to cancel.
+        if task.cancel_requested || task.exited {
+            return Ok(());
+        }
+
+        store.request_guest_task_cancellation(self.task, false)?;
+        Ok(())
+    }
+
     /// The host future for an async task was dropped.
     ///
     /// If the parameters have not been lowered yet, it is no longer valid to
@@ -6917,6 +7088,7 @@ pub(crate) fn prepare_call<T, R>(
     let state = store.0.concurrent_state_mut()?;
 
     let (tx, rx) = oneshot::channel();
+    let task_handle_state = task::GuestTaskHandleState::new();
 
     let instance = handle.instance().runtime_instance(component_instance);
     let thread = GuestTask::new(
@@ -6934,6 +7106,7 @@ pub(crate) fn prepare_call<T, R>(
         },
         Caller::Host {
             tx: Some(tx),
+            task_handle_state: Some(task_handle_state.clone()),
             caller,
         },
         callback.map(|callback| {
@@ -6951,18 +7124,32 @@ pub(crate) fn prepare_call<T, R>(
         async_lifted,
     )?;
 
+    let group = state.get_mut(thread.task)?.group;
+    let task_handle = GuestTaskHandle::new(
+        store.0.id(),
+        TaskId {
+            task: thread.task,
+            runtime_instance: instance,
+        },
+        group,
+        task_handle_state,
+    );
+
     Ok(PreparedCall {
         handle,
         thread,
         param_count,
         rx,
+        task_handle,
         _phantom: PhantomData,
     })
 }
 
 pub(crate) struct StagedCall<R> {
     store: StoreId,
-    rx: oneshot::Receiver<LiftedResult>,
+    rx: oneshot::Receiver<HostCallResult>,
+    /// The handle used to cancel the task or wait for it to exit.
+    task_handle: GuestTaskHandle,
     _marker: PhantomData<fn() -> R>,
     /// The task group to which the underlying task belongs.
     ///
@@ -6994,6 +7181,7 @@ impl<R> StagedCall<R> {
             thread,
             param_count,
             rx,
+            task_handle,
             ..
         } = prepared;
 
@@ -7006,9 +7194,14 @@ impl<R> StagedCall<R> {
         Ok(StagedCall {
             store: store.0.id(),
             rx,
+            task_handle,
             _marker: PhantomData,
             group,
         })
+    }
+
+    fn task_handle(&self) -> GuestTaskHandle {
+        self.task_handle.clone()
     }
 }
 
@@ -7021,10 +7214,11 @@ where
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         check_ambient_store(self.store);
         Pin::new(&mut self.rx).poll(cx).map(|result| match result {
-            Ok(r) => match r.downcast() {
+            Ok(HostCallResult::Returned(r)) => match r.downcast() {
                 Ok(r) => Ok(*r),
                 Err(_) => bail_bug!("wrong type of value produced"),
             },
+            Ok(HostCallResult::Cancelled) => Err(GuestTaskCancelled.into()),
             Err(oneshot::Canceled) => bail_bug!("channel erroneously dropped"),
         })
     }
